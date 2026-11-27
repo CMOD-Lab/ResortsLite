@@ -1,11 +1,14 @@
 package com.demo.resortslite;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import javax.servlet.http.HttpSession;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/bookings")
@@ -14,9 +17,13 @@ public class BookingController {
     @Autowired
     private BookingService bookingService;
 
-    // VIOLATION cr-java-0067 [Cloud Compatibility / Mandatory]: In-memory cache without TTL
-    // breaks horizontal scaling — cache is instance-local, invisible to other EC2 instances
-    private static final Map<String, Object> bookingCache = new HashMap<>(); // cr-java-0067
+    // Booking cache lives in Amazon ElastiCache for Redis (ELASTICACHE_ENDPOINT via spring.redis.host),
+    // shared by all instances, with an expiry on every entry.
+    private static final long BOOKING_CACHE_TTL_SECONDS = 3600;
+    private static final String BOOKING_CACHE_PREFIX = "booking:";
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     @PostMapping("/create")
     public Map<String, Object> createBooking(
@@ -34,7 +41,13 @@ public class BookingController {
         session.setAttribute("lastBooking", booking); // cr-java-0065
         session.setAttribute("guestName", guestName); // cr-java-0065
 
-        bookingCache.put((String) booking.get("bookingId"), booking);
+        try {
+            redisTemplate.opsForValue().set(BOOKING_CACHE_PREFIX + booking.get("bookingId"),
+                    new ObjectMapper().writeValueAsString(booking),
+                    BOOKING_CACHE_TTL_SECONDS, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            // cache is best effort, as the old in-memory put never failed the request
+        }
 
         Map<String, Object> response = new HashMap<>();
         response.put("status", "confirmed");

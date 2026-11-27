@@ -3,6 +3,14 @@ package com.demo.resortslite;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
+import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import javax.annotation.PreDestroy;
 
 import java.security.MessageDigest;
 import java.util.HashMap;
@@ -15,12 +23,11 @@ public class BookingService {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    // VIOLATION [Security Health / Critical]: Hardcoded database credentials in source code.
-    // If this repo is pushed to GitHub (even private), credentials are permanently exposed
-    // in git history. AWS Secrets Manager or Parameter Store must be used instead.
+    // Database credentials are no longer in the source: they are read from AWS Secrets Manager
+    // (secret named by DB_SECRET_NAME, JSON with "username" and "password") by dbCredential().
     private static final String DB_HOST = "db-prod.resorts-internal.com"; // cr-java-0021
-    private static final String DB_USER = "admin";                         // sec-cred-001
-    private static final String DB_PASS = "Resort$Pass#2019!";             // sec-cred-001
+
+    private SecretsManagerClient secretsClient; // built lazily on first use
 
     // VIOLATION cr-java-0021 [Cloud Compatibility / Mandatory]: Hardcoded infrastructure
     // hostname. Cloud IP addresses and service endpoints change on restart, redeployment,
@@ -101,6 +108,33 @@ public class BookingService {
 
     public String generateReport(String month) {
         return "Report generation triggered for: " + month + " via " + PAYMENT_API;
+    }
+
+    /** Reads one field ("username" or "password") of the DB secret; null when the secret cannot be read. */
+    private synchronized String dbCredential(String field) {
+        try {
+            String secretName = System.getenv("DB_SECRET_NAME");
+            if (secretName == null || secretName.isEmpty()) {
+                return null;
+            }
+            if (secretsClient == null) {
+                secretsClient = SecretsManagerClient.create();
+            }
+            String json = secretsClient.getSecretValue(
+                    GetSecretValueRequest.builder().secretId(secretName).build()).secretString();
+            JsonNode node = new ObjectMapper().readTree(json).get(field);
+            return node == null ? null : node.asText();
+        } catch (SdkException | java.io.IOException e) {
+            return null;
+        }
+    }
+
+    @PreDestroy
+    synchronized void closeSecretsClient() {
+        if (secretsClient != null) {
+            secretsClient.close();
+            secretsClient = null;
+        }
     }
 
     private String md5Hash(String input) { // sec-weak-hash-001
